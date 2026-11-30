@@ -2815,6 +2815,47 @@ bool retro_unserialize(const void *data, size_t size)
    return MDFNSS_LoadSM(&st, 0, 0);
 }
 
+/* gth fork: read-only views of video state for game-transformer-harness, outside
+ * libretro.h's ids (its RETRO_MEMORY_MASK leaves the bits above the low byte to cores).
+ * The harness's docs/libretro.md ("Private memory ids") documents each id's layout. None
+ * is in the savestate, so state sizes and formats are unchanged. */
+#define GTH_MEMORY_PCE_SAT       0x47540020u /* vdc->SAT: 256 host-order u16 words, 512 B */
+#define GTH_MEMORY_PCE_PALETTE   0x47540021u /* vce.color_table: 512 host-order u16, 1024 B */
+#define GTH_MEMORY_PCE_REGISTERS 0x47540022u /* gth_pce_registers below, 48 B */
+#define GTH_PCE_REGISTERS_SIZE   48
+
+/* The VDC's registers and the VCE's control, which the core keeps in struct fields between
+ * other state, packed on each read (host-order u16 unless noted):
+ *   0x00  20 x u16  VDC register 0x00-0x13 by number (0x02 holds the VRAM read buffer, VRR;
+ *                   0x03 and 0x04 don't exist and are 0)
+ *   0x28  u8        VDC address register (select, low 5 bits)
+ *   0x29  u8        VDC status
+ *   0x2A  u8        VCE control register as written (dot clock, 263 lines, black and white)
+ *   0x2B  u8        0
+ *   0x2C  u16       VCE colour table address
+ *   0x2E  u16       0 */
+static uint8_t gth_pce_registers[GTH_PCE_REGISTERS_SIZE];
+
+static void gth_pack_pce_registers(void)
+{
+   uint16_t r[20] = {0};
+   uint16_t ctaddress = vce.ctaddress;
+
+   r[0x00] = vdc->MAWR; r[0x01] = vdc->MARR; r[0x02] = vdc->read_buffer;
+   r[0x05] = vdc->CR;   r[0x06] = vdc->RCR;  r[0x07] = vdc->BXR;
+   r[0x08] = vdc->BYR;  r[0x09] = vdc->MWR;  r[0x0a] = vdc->HSR;
+   r[0x0b] = vdc->HDR;  r[0x0c] = vdc->VSR;  r[0x0d] = vdc->VDR;
+   r[0x0e] = vdc->VCR;  r[0x0f] = vdc->DCR;  r[0x10] = vdc->SOUR;
+   r[0x11] = vdc->DESR; r[0x12] = vdc->LENR; r[0x13] = vdc->SATB;
+
+   memset(gth_pce_registers, 0, sizeof(gth_pce_registers));
+   memcpy(gth_pce_registers, r, sizeof(r));
+   gth_pce_registers[0x28] = vdc->select & 0x1F;
+   gth_pce_registers[0x29] = vdc->status;
+   gth_pce_registers[0x2A] = vce.CR;
+   memcpy(gth_pce_registers + 0x2C, &ctaddress, 2);
+}
+
 void *retro_get_memory_data(unsigned type)
 {
    switch (type)
@@ -2826,7 +2867,16 @@ void *retro_get_memory_data(unsigned type)
       case RETRO_MEMORY_SYSTEM_RAM:
          return BaseRAM;
       case RETRO_MEMORY_VIDEO_RAM:
-         return vdc->VRAM;
+         return vdc ? vdc->VRAM : NULL;
+      case GTH_MEMORY_PCE_SAT:
+         return vdc ? vdc->SAT : NULL;
+      case GTH_MEMORY_PCE_PALETTE:
+         return vdc ? vce.color_table : NULL;
+      case GTH_MEMORY_PCE_REGISTERS:
+         if (!vdc)
+            return NULL;
+         gth_pack_pce_registers();
+         return gth_pce_registers;
       case RETRO_MEMORY_ROM:
          return ROMSpace;
       default:
@@ -2847,7 +2897,13 @@ size_t retro_get_memory_size(unsigned type)
       case RETRO_MEMORY_SYSTEM_RAM:
          return 8192;
       case RETRO_MEMORY_VIDEO_RAM:
-         return 65536;
+         return vdc ? 65536 : 0;
+      case GTH_MEMORY_PCE_SAT:
+         return vdc ? sizeof(vdc->SAT) : 0;
+      case GTH_MEMORY_PCE_PALETTE:
+         return vdc ? sizeof(vce.color_table) : 0;
+      case GTH_MEMORY_PCE_REGISTERS:
+         return vdc ? GTH_PCE_REGISTERS_SIZE : 0;
       case RETRO_MEMORY_ROM:
          return (0x88 * 8192 + 8192);  // TODO: dynamic based on loaded content?
       default:
